@@ -31,6 +31,7 @@ use windows::{
     System::{Com::*, LibraryLoader::GetModuleHandleW},
     UI::{Input::KeyboardAndMouse::SetFocus, Shell::*, WindowsAndMessaging::*},
   },
+  UI::ViewManagement::UISettings,
 };
 
 use self::drag_drop::DragDropController;
@@ -108,6 +109,8 @@ struct WebViewState {
   // Desired visibility, remembered so a `set_visible` issued before the
   // controller exists is applied once it does.
   visible: bool,
+  // The system text scale currently compensated for in the controller's zoom factor.
+  text_scale: f64,
   controller: Option<ICoreWebView2Controller>,
   webview: Option<ICoreWebView2>,
   env: Option<ICoreWebView2Environment>,
@@ -231,6 +234,7 @@ impl InnerWebView {
     let state = Rc::new(RefCell::new(WebViewState {
       alive: true,
       visible,
+      text_scale: 1.0,
       controller: None,
       webview: None,
       env: None,
@@ -617,6 +621,9 @@ impl InnerWebView {
     }
 
     creation.attributes.visible = creation.state.borrow().visible;
+    if let Err(error) = Self::install_text_scale_compensation(&controller, &creation.state) {
+      log::warn!("Could not compensate for Windows text scaling in WebView2: {error:?}");
+    }
 
     // One registration gives one completion to continue from. The separator keeps a script ending
     // in a line comment or without a semicolon from swallowing the next one.
@@ -760,6 +767,57 @@ impl InnerWebView {
       )?;
     }
 
+    Ok(())
+  }
+
+  fn update_text_scale_compensation(
+    controller: &ICoreWebView2Controller,
+    settings: &UISettings,
+    state: &RefCell<WebViewState>,
+  ) -> windows::core::Result<()> {
+    let text_scale = settings.TextScaleFactor()?;
+    let previous = state.borrow().text_scale;
+    if previous == text_scale {
+      return Ok(());
+    }
+    // Preserve the existing page zoom. Monitor moves also raise the rasterization event, but
+    // the compensation depends only on the system text size.
+    let mut zoom = 1.0;
+    unsafe {
+      controller.ZoomFactor(&mut zoom)?;
+      controller.SetZoomFactor(zoom * previous / text_scale)?;
+    }
+    state.borrow_mut().text_scale = text_scale;
+    Ok(())
+  }
+
+  fn install_text_scale_compensation(
+    controller: &ICoreWebView2Controller,
+    state: &Rc<RefCell<WebViewState>>,
+  ) -> Result<()> {
+    let controller3 = match controller.cast::<ICoreWebView2Controller3>() {
+      Ok(controller) => controller,
+      // Older runtimes cannot report changes to the rasterization scale.
+      Err(error) if error.code() == E_NOINTERFACE => return Ok(()),
+      Err(error) => return Err(error.into()),
+    };
+    let settings = UISettings::new()?;
+    let event_settings = settings.clone();
+    let state_ref = Rc::downgrade(state);
+    // WebView2 includes text scaling in the rasterization scale. Compensating with page zoom
+    // keeps fixed-size editors inside their native bounds and preserves per-monitor DPI tracking.
+    unsafe {
+      controller3.add_RasterizationScaleChanged(
+        &RasterizationScaleChangedEventHandler::create(Box::new(move |controller, _| {
+          if let (Some(controller), Some(state)) = (controller, state_ref.upgrade()) {
+            Self::update_text_scale_compensation(&controller, &event_settings, &state)?;
+          }
+          Ok(())
+        })),
+        &mut EventRegistrationToken::default(),
+      )?;
+    }
+    Self::update_text_scale_compensation(controller, &settings, state)?;
     Ok(())
   }
 
@@ -1787,8 +1845,12 @@ impl InnerWebView {
   }
 
   pub fn zoom(&self, scale_factor: f64) -> Result<()> {
-    if let Some(controller) = self.state.borrow().controller.clone() {
-      unsafe { controller.SetZoomFactor(scale_factor) }.map_err(Into::into)
+    let (controller, text_scale) = {
+      let state = self.state.borrow();
+      (state.controller.clone(), state.text_scale)
+    };
+    if let Some(controller) = controller {
+      unsafe { controller.SetZoomFactor(scale_factor / text_scale) }.map_err(Into::into)
     } else {
       Ok(())
     }

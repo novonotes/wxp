@@ -4,6 +4,7 @@
 
 mod drag_drop;
 mod keyboard_routing;
+mod text_scale;
 mod util;
 
 use std::{
@@ -108,6 +109,8 @@ struct WebViewState {
   // Desired visibility, remembered so a `set_visible` issued before the
   // controller exists is applied once it does.
   visible: bool,
+  // The system text scale currently compensated for in the controller's zoom factor.
+  text_scale: f64,
   controller: Option<ICoreWebView2Controller>,
   webview: Option<ICoreWebView2>,
   env: Option<ICoreWebView2Environment>,
@@ -231,6 +234,7 @@ impl InnerWebView {
     let state = Rc::new(RefCell::new(WebViewState {
       alive: true,
       visible,
+      text_scale: 1.0,
       controller: None,
       webview: None,
       env: None,
@@ -617,6 +621,9 @@ impl InnerWebView {
     }
 
     creation.attributes.visible = creation.state.borrow().visible;
+    if creation.is_child {
+      text_scale::configure(&controller, &creation.state);
+    }
 
     // One registration gives one completion to continue from. The separator keeps a script ending
     // in a line comment or without a semicolon from swallowing the next one.
@@ -1787,11 +1794,7 @@ impl InnerWebView {
   }
 
   pub fn zoom(&self, scale_factor: f64) -> Result<()> {
-    if let Some(controller) = self.state.borrow().controller.clone() {
-      unsafe { controller.SetZoomFactor(scale_factor) }.map_err(Into::into)
-    } else {
-      Ok(())
-    }
+    text_scale::set_zoom(&self.state, scale_factor)
   }
 
   pub fn load_url(&self, url: &str) -> Result<()> {

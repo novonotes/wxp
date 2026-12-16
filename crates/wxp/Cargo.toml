@@ -23,6 +23,12 @@ log = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 directories = "5"
+windows-sys = { workspace = true, features = [
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [dev-dependencies]
 serde_json = { workspace = true }
@@ -31,6 +37,7 @@ chrono = "0.4"
 winit = "0.30"
 novonotes_run_loop = { workspace = true }
 host_window = { workspace = true }
+run_loop_test_utils = { workspace = true }
 
 [[test]]
 name = "wxp_webview_test"

@@ -1,12 +1,23 @@
-use novonotes_run_loop::{RunLoop, RunLoopSender};
+use novonotes_run_loop::{RunLoop, RunLoopGuard};
 use send_wrapper::SendWrapper;
-use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 use wry::WebView;
 
+use crate::keyboard::KeyboardRouting;
+use crate::page_load::PageLoadMonitor;
 use crate::{Error, Rect, Result};
+
+#[cfg(windows)]
+mod parent_wheel;
+
+struct NativeWebView {
+    // Remove the parent subclass before wry destroys the child window.
+    #[cfg(windows)]
+    parent_wheel: std::cell::OnceCell<Option<parent_wheel::ParentWheel>>,
+    view: WebView,
+}
 
 /// UI-thread owner of a native WebView.
 ///
@@ -15,8 +26,11 @@ use crate::{Error, Rect, Result};
 pub struct WxpWebView {
     // The native WebView still lives behind SendWrapper because WebViewDispatch must be able to
     // carry a weak handle across threads. Direct access remains confined to this module.
-    inner: Arc<SendWrapper<RefCell<WebView>>>,
-    sender: RunLoopSender,
+    inner: Arc<SendWrapper<NativeWebView>>,
+    page_load: PageLoadMonitor,
+    // Keep the process-wide run loop bound while the native WebView exists. Field order is
+    // intentional: `inner` must be dropped before this guard releases the run loop binding.
+    _run_loop_guard: RunLoopGuard,
     // Keep the owner !Send + !Sync so native WebView lifetime never moves away from the UI thread.
     _not_send_sync: PhantomData<Rc<()>>,
 }
@@ -34,8 +48,7 @@ pub struct WxpWebView {
 #[derive(Clone)]
 pub struct WebViewDispatch {
     // Weak ownership keeps this handle Send + Sync without making it a hidden lifetime owner.
-    inner: Weak<SendWrapper<RefCell<WebView>>>,
-    sender: RunLoopSender,
+    inner: Weak<SendWrapper<NativeWebView>>,
 }
 
 struct AbandonedPostCleanup<C: FnOnce() + Send + 'static> {
@@ -85,15 +98,26 @@ impl std::fmt::Debug for WebViewDispatch {
 
 impl WxpWebView {
     /// Creates a new WebView owner.
-    pub(crate) fn new(webview: WebView) -> Result<Self> {
+    pub(crate) fn new(webview: WebView, page_load: PageLoadMonitor) -> Result<Self> {
         if !RunLoop::is_run_loop_thread() {
             return Err(Error::RunLoopNotInitialized);
         }
+        let run_loop_guard = RunLoop::init().map_err(|_| Error::RunLoopNotInitialized)?;
         Ok(Self {
-            inner: Arc::new(SendWrapper::new(RefCell::new(webview))),
-            sender: RunLoop::sender().map_err(|_| Error::RunLoopNotInitialized)?,
+            inner: Arc::new(SendWrapper::new(NativeWebView {
+                #[cfg(windows)]
+                parent_wheel: std::cell::OnceCell::new(),
+                view: webview,
+            })),
+            page_load,
+            _run_loop_guard: run_loop_guard,
             _not_send_sync: PhantomData,
         })
+    }
+
+    /// Returns a handle for reading how far the page has loaded.
+    pub fn page_load_monitor(&self) -> PageLoadMonitor {
+        self.page_load.clone()
     }
 
     /// Returns a thread-safe dispatch handle for this WebView.
@@ -101,8 +125,52 @@ impl WxpWebView {
         WebViewDispatch {
             // Dispatch handles intentionally do not prolong the native WebView lifetime.
             inner: Arc::downgrade(&self.inner),
-            sender: self.sender.clone(),
         }
+    }
+
+    pub fn set_keyboard_routing(&self, routing: KeyboardRouting) -> Result<()> {
+        set_keyboard_routing_for_wry_webview(&self.inner.view, routing).map_err(Into::into)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn set_keyboard_routing_for_wry_webview(
+    webview: &WebView,
+    routing: KeyboardRouting,
+) -> std::result::Result<(), wry::Error> {
+    use wry::WebViewExtMacOS;
+
+    // Keep raw native access inside this owner so wxp can expose a stable routing policy
+    // without leaking wry's platform extension traits through its public API.
+    webview.set_keyboard_event_routing(routing.macos_routing())
+}
+
+#[cfg(windows)]
+fn set_keyboard_routing_for_wry_webview(
+    webview: &WebView,
+    routing: KeyboardRouting,
+) -> std::result::Result<(), wry::Error> {
+    use wry::WebViewExtWindows;
+
+    // WebView2 creation can complete after this call, so the wry backend stores the policy
+    // and installs it once the controller and child HWNDs exist.
+    webview.set_keyboard_event_routing(routing.windows_routing())
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn set_keyboard_routing_for_wry_webview(
+    _webview: &WebView,
+    _routing: KeyboardRouting,
+) -> std::result::Result<(), wry::Error> {
+    Ok(())
+}
+
+impl WebViewDispatch {
+    /// Posts a keyboard routing update to the WebView's run loop.
+    pub fn post_set_keyboard_routing(&self, routing: KeyboardRouting) -> Result<()> {
+        self.post_webview_op("set_keyboard_routing", move |native| {
+            set_keyboard_routing_for_wry_webview(&native.view, routing)
+        })
     }
 }
 
@@ -110,24 +178,43 @@ impl WebViewDispatch {
     /// Posts JavaScript evaluation to the WebView's run loop.
     pub fn post_eval_script(&self, script: impl Into<String>) -> Result<()> {
         let script = script.into();
-        self.post_webview_op("evaluate_script", move |webview| {
-            webview.evaluate_script(&script)
+        self.post_webview_op("evaluate_script", move |native| {
+            native.view.evaluate_script(&script)
         })
     }
 
     /// Posts a bounds update to the WebView's run loop.
     pub fn post_set_bounds(&self, bounds: Rect) -> Result<()> {
-        self.post_webview_op("set_bounds", move |webview| webview.set_bounds(bounds))
+        self.post_webview_op("set_bounds", move |native| native.view.set_bounds(bounds))
     }
 
     /// Posts a visibility update to the WebView's run loop.
     pub fn post_set_visible(&self, visible: bool) -> Result<()> {
-        self.post_webview_op("set_visible", move |webview| webview.set_visible(visible))
+        self.post_webview_op("set_visible", move |native| {
+            native.view.set_visible(visible)
+        })
     }
 
     /// Posts a request to move focus back to the parent window.
+    ///
+    /// On Windows this also lets the WebView receive vertical and horizontal
+    /// wheel input over its content while the parent has keyboard focus, even
+    /// when scrolling inactive windows is disabled.
     pub fn post_focus_parent(&self) -> Result<()> {
-        self.post_webview_op("focus_parent", move |webview| webview.focus_parent())
+        self.post_webview_op("focus_parent", |native| {
+            #[cfg(windows)]
+            native.parent_wheel.get_or_init(|| {
+                use wry::WebViewExtWindows;
+                // Cache failure too. A parent on another UI thread cannot be
+                // subclassed, and retrying on every focus return won't fix it.
+                parent_wheel::ParentWheel::install(native.view.hwnd().0)
+                    .inspect_err(|reason| {
+                        log::warn!("Could not forward parent wheel input: {reason}")
+                    })
+                    .ok()
+            });
+            native.view.focus_parent()
+        })
     }
 
     pub(crate) fn is_alive(&self) -> bool {
@@ -147,14 +234,14 @@ impl WebViewDispatch {
         let script = script.into();
         self.post_webview_op_or_else(
             "evaluate_script",
-            move |webview| webview.evaluate_script(&script),
+            move |native| native.view.evaluate_script(&script),
             on_webview_closed,
         )
     }
 
     fn post_webview_op<F>(&self, operation: &'static str, op: F) -> Result<()>
     where
-        F: FnOnce(&WebView) -> std::result::Result<(), wry::Error> + Send + 'static,
+        F: FnOnce(&NativeWebView) -> std::result::Result<(), wry::Error> + Send + 'static,
     {
         self.post_webview_op_or_else(operation, op, || {})
     }
@@ -166,7 +253,7 @@ impl WebViewDispatch {
         on_webview_closed: C,
     ) -> Result<()>
     where
-        F: FnOnce(&WebView) -> std::result::Result<(), wry::Error> + Send + 'static,
+        F: FnOnce(&NativeWebView) -> std::result::Result<(), wry::Error> + Send + 'static,
         C: FnOnce() + Send + 'static,
     {
         if !self.is_alive() {
@@ -185,18 +272,18 @@ impl WebViewDispatch {
                 cleanup.run();
                 return;
             };
-            if let Err(error) = op(&webview.borrow()) {
+            if let Err(error) = op(&webview) {
                 log::error!("wxp WebView {operation} failed: {error}");
             }
             cleanup.disarm();
         };
 
-        if self.sender.is_same_thread() {
+        if RunLoop::is_run_loop_thread() {
             // Running inline preserves same-thread WebView error reporting and avoids queueing work
             // behind the command currently servicing the WebView.
             run();
-        } else if !self.sender.send(run) {
-            return Err(Error::RunLoopNotInitialized);
+        } else {
+            RunLoop::post(move |_| run()).map_err(|_| Error::RunLoopNotInitialized)?;
         }
 
         Ok(())

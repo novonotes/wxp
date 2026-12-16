@@ -1661,8 +1661,39 @@ impl WebViewBuilderExtIos for WebViewBuilder<'_> {
   }
 }
 
+/// The failed operation in asynchronous WebView2 setup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WebView2CreationStage {
+  /// Create the browser environment.
+  Environment,
+  /// Create or configure the controller options.
+  ControllerOptions,
+  /// Request or complete controller creation.
+  Controller,
+  /// Initialize the WebView after the controller becomes available.
+  Initialization,
+  /// Register the document initialization script.
+  InitializationScript,
+  /// Submit the first navigation, including a queued request that replaced the builder URL.
+  InitialNavigation,
+}
+
+impl WebView2CreationStage {
+  /// Stable labels let diagnostics correlate failures across versions.
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::Environment => "environment",
+      Self::ControllerOptions => "controller_options",
+      Self::Controller => "controller",
+      Self::Initialization => "initialization",
+      Self::InitializationScript => "initialization_script",
+      Self::InitialNavigation => "initial_navigation",
+    }
+  }
+}
+
 #[cfg(windows)]
-type CreationErrorHandler = std::rc::Rc<dyn Fn(&'static str, Option<i32>)>;
+type CreationErrorHandler = std::rc::Rc<dyn Fn(WebView2CreationStage, Option<i32>)>;
 
 #[cfg(windows)]
 #[derive(Clone)]
@@ -1699,11 +1730,12 @@ impl Default for PlatformSpecificWebViewAttributes {
 
 #[cfg(windows)]
 pub trait WebViewBuilderExtWindows {
-  /// Reports failures after construction returns, including the initial navigation request.
-  /// The callback runs on the owning thread with a static stage and the HRESULT, if available.
+  /// Reports the first asynchronous failure at any [WebView2CreationStage].
+  /// The handler runs at most once per WebView, on the owning thread, with the
+  /// HRESULT when available. Failures after the WebView is dropped are ignored.
   fn with_creation_error_handler(
     self,
-    handler: impl Fn(&'static str, Option<i32>) + 'static,
+    handler: impl Fn(WebView2CreationStage, Option<i32>) + 'static,
   ) -> Self;
 
   /// Pass additional args to WebView2 upon creating the webview.
@@ -1790,7 +1822,7 @@ pub trait WebViewBuilderExtWindows {
 impl WebViewBuilderExtWindows for WebViewBuilder<'_> {
   fn with_creation_error_handler(
     mut self,
-    handler: impl Fn(&'static str, Option<i32>) + 'static,
+    handler: impl Fn(WebView2CreationStage, Option<i32>) + 'static,
   ) -> Self {
     self.platform_specific.creation_error_handler = Some(std::rc::Rc::new(handler));
     self

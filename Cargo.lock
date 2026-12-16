@@ -4802,6 +4802,7 @@ dependencies = [
  "serde_json",
  "tao 0.30.8",
  "thiserror 2.0.18",
+ "windows-sys 0.59.0",
  "winit",
  "wry",
  "zip",

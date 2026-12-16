@@ -356,6 +356,7 @@ mod proxy;
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 mod util;
 mod web_context;
+mod webview2_creation_stage;
 
 #[cfg(target_os = "android")]
 pub(crate) mod android;
@@ -413,6 +414,7 @@ pub use error::*;
 pub use http;
 pub use proxy::{ProxyConfig, ProxyEndpoint};
 pub use web_context::WebContext;
+pub use webview2_creation_stage::WebView2CreationStage;
 
 #[cfg(target_os = "ios")]
 pub type InputAccessoryViewBuilder =
@@ -1658,37 +1660,6 @@ impl WebViewBuilderExtIos for WebViewBuilder<'_> {
       .platform_specific
       .limit_navigations_to_app_bound_domains = limit_navigations;
     self
-  }
-}
-
-/// The failed operation in asynchronous WebView2 setup.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WebView2CreationStage {
-  /// Create the browser environment.
-  Environment,
-  /// Create or configure the controller options.
-  ControllerOptions,
-  /// Request or complete controller creation.
-  Controller,
-  /// Initialize the WebView after the controller becomes available.
-  Initialization,
-  /// Register the document initialization script.
-  InitializationScript,
-  /// Submit the first navigation, including a queued request that replaced the builder URL.
-  InitialNavigation,
-}
-
-impl WebView2CreationStage {
-  /// Stable labels let diagnostics correlate failures across versions.
-  pub fn as_str(self) -> &'static str {
-    match self {
-      Self::Environment => "environment",
-      Self::ControllerOptions => "controller_options",
-      Self::Controller => "controller",
-      Self::Initialization => "initialization",
-      Self::InitializationScript => "initialization_script",
-      Self::InitialNavigation => "initial_navigation",
-    }
   }
 }
 

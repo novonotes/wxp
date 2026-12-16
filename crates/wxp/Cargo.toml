@@ -23,6 +23,11 @@ log = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 directories = "5"
+windows-sys = { workspace = true, features = [
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [dev-dependencies]
 serde_json = { workspace = true }

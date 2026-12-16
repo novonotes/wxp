@@ -1,6 +1,5 @@
 use novonotes_run_loop::{RunLoop, RunLoopGuard};
 use send_wrapper::SendWrapper;
-use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
@@ -10,6 +9,16 @@ use crate::keyboard::KeyboardRouting;
 use crate::page_load::PageLoadMonitor;
 use crate::{Error, Rect, Result};
 
+#[cfg(windows)]
+mod parent_wheel;
+
+struct NativeWebView {
+    // Remove the parent subclass before wry destroys the child window.
+    #[cfg(windows)]
+    parent_wheel: std::cell::OnceCell<Option<parent_wheel::ParentWheel>>,
+    view: WebView,
+}
+
 /// UI-thread owner of a native WebView.
 ///
 /// `WxpWebView` owns the native WebView lifetime and is intentionally `!Send + !Sync`.
@@ -17,7 +26,7 @@ use crate::{Error, Rect, Result};
 pub struct WxpWebView {
     // The native WebView still lives behind SendWrapper because WebViewDispatch must be able to
     // carry a weak handle across threads. Direct access remains confined to this module.
-    inner: Arc<SendWrapper<RefCell<WebView>>>,
+    inner: Arc<SendWrapper<NativeWebView>>,
     page_load: PageLoadMonitor,
     // Keep the process-wide run loop bound while the native WebView exists. Field order is
     // intentional: `inner` must be dropped before this guard releases the run loop binding.
@@ -39,7 +48,7 @@ pub struct WxpWebView {
 #[derive(Clone)]
 pub struct WebViewDispatch {
     // Weak ownership keeps this handle Send + Sync without making it a hidden lifetime owner.
-    inner: Weak<SendWrapper<RefCell<WebView>>>,
+    inner: Weak<SendWrapper<NativeWebView>>,
 }
 
 struct AbandonedPostCleanup<C: FnOnce() + Send + 'static> {
@@ -95,7 +104,11 @@ impl WxpWebView {
         }
         let run_loop_guard = RunLoop::init().map_err(|_| Error::RunLoopNotInitialized)?;
         Ok(Self {
-            inner: Arc::new(SendWrapper::new(RefCell::new(webview))),
+            inner: Arc::new(SendWrapper::new(NativeWebView {
+                #[cfg(windows)]
+                parent_wheel: std::cell::OnceCell::new(),
+                view: webview,
+            })),
             page_load,
             _run_loop_guard: run_loop_guard,
             _not_send_sync: PhantomData,
@@ -116,7 +129,7 @@ impl WxpWebView {
     }
 
     pub fn set_keyboard_routing(&self, routing: KeyboardRouting) -> Result<()> {
-        set_keyboard_routing_for_wry_webview(&self.inner.borrow(), routing).map_err(Into::into)
+        set_keyboard_routing_for_wry_webview(&self.inner.view, routing).map_err(Into::into)
     }
 }
 
@@ -155,8 +168,8 @@ fn set_keyboard_routing_for_wry_webview(
 impl WebViewDispatch {
     /// Posts a keyboard routing update to the WebView's run loop.
     pub fn post_set_keyboard_routing(&self, routing: KeyboardRouting) -> Result<()> {
-        self.post_webview_op("set_keyboard_routing", move |webview| {
-            set_keyboard_routing_for_wry_webview(webview, routing)
+        self.post_webview_op("set_keyboard_routing", move |native| {
+            set_keyboard_routing_for_wry_webview(&native.view, routing)
         })
     }
 }
@@ -165,24 +178,37 @@ impl WebViewDispatch {
     /// Posts JavaScript evaluation to the WebView's run loop.
     pub fn post_eval_script(&self, script: impl Into<String>) -> Result<()> {
         let script = script.into();
-        self.post_webview_op("evaluate_script", move |webview| {
-            webview.evaluate_script(&script)
+        self.post_webview_op("evaluate_script", move |native| {
+            native.view.evaluate_script(&script)
         })
     }
 
     /// Posts a bounds update to the WebView's run loop.
     pub fn post_set_bounds(&self, bounds: Rect) -> Result<()> {
-        self.post_webview_op("set_bounds", move |webview| webview.set_bounds(bounds))
+        self.post_webview_op("set_bounds", move |native| native.view.set_bounds(bounds))
     }
 
     /// Posts a visibility update to the WebView's run loop.
     pub fn post_set_visible(&self, visible: bool) -> Result<()> {
-        self.post_webview_op("set_visible", move |webview| webview.set_visible(visible))
+        self.post_webview_op("set_visible", move |native| {
+            native.view.set_visible(visible)
+        })
     }
 
     /// Posts a request to move focus back to the parent window.
+    ///
+    /// On Windows this also lets the WebView receive vertical wheel input over
+    /// its content while the parent has keyboard focus, even when scrolling
+    /// inactive windows is disabled.
     pub fn post_focus_parent(&self) -> Result<()> {
-        self.post_webview_op("focus_parent", move |webview| webview.focus_parent())
+        self.post_webview_op("focus_parent", |native| {
+            #[cfg(windows)]
+            native.parent_wheel.get_or_init(|| {
+                use wry::WebViewExtWindows;
+                parent_wheel::ParentWheel::install(native.view.hwnd().0)
+            });
+            native.view.focus_parent()
+        })
     }
 
     pub(crate) fn is_alive(&self) -> bool {
@@ -202,14 +228,14 @@ impl WebViewDispatch {
         let script = script.into();
         self.post_webview_op_or_else(
             "evaluate_script",
-            move |webview| webview.evaluate_script(&script),
+            move |native| native.view.evaluate_script(&script),
             on_webview_closed,
         )
     }
 
     fn post_webview_op<F>(&self, operation: &'static str, op: F) -> Result<()>
     where
-        F: FnOnce(&WebView) -> std::result::Result<(), wry::Error> + Send + 'static,
+        F: FnOnce(&NativeWebView) -> std::result::Result<(), wry::Error> + Send + 'static,
     {
         self.post_webview_op_or_else(operation, op, || {})
     }
@@ -221,7 +247,7 @@ impl WebViewDispatch {
         on_webview_closed: C,
     ) -> Result<()>
     where
-        F: FnOnce(&WebView) -> std::result::Result<(), wry::Error> + Send + 'static,
+        F: FnOnce(&NativeWebView) -> std::result::Result<(), wry::Error> + Send + 'static,
         C: FnOnce() + Send + 'static,
     {
         if !self.is_alive() {
@@ -240,7 +266,7 @@ impl WebViewDispatch {
                 cleanup.run();
                 return;
             };
-            if let Err(error) = op(&webview.borrow()) {
+            if let Err(error) = op(&webview) {
                 log::error!("wxp WebView {operation} failed: {error}");
             }
             cleanup.disarm();

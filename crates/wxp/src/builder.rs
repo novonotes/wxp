@@ -385,6 +385,14 @@ impl<'a> WxpWebViewBuilder<'a> {
                 move |event, _url| page_load.record(event)
             });
 
+        #[cfg(windows)]
+        let builder = {
+            use wry::WebViewBuilderExtWindows;
+            let monitor = page_load.clone();
+            builder.with_creation_error_handler(move |stage, hresult| {
+                monitor.creation_failed(stage, hresult);
+            })
+        };
         let webview = builder.build_as_child(window)?;
         let webview = WxpWebView::new(webview, page_load)?;
         apply_keyboard_routing(&webview, self.keyboard_routing)?;

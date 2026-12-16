@@ -356,6 +356,7 @@ mod proxy;
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 mod util;
 mod web_context;
+mod webview2_creation_stage;
 
 #[cfg(target_os = "android")]
 pub(crate) mod android;
@@ -413,6 +414,7 @@ pub use error::*;
 pub use http;
 pub use proxy::{ProxyConfig, ProxyEndpoint};
 pub use web_context::WebContext;
+pub use webview2_creation_stage::WebView2CreationStage;
 
 #[cfg(target_os = "ios")]
 pub type InputAccessoryViewBuilder =
@@ -1662,8 +1664,12 @@ impl WebViewBuilderExtIos for WebViewBuilder<'_> {
 }
 
 #[cfg(windows)]
+type CreationErrorHandler = std::rc::Rc<dyn Fn(WebView2CreationStage, Option<i32>)>;
+
+#[cfg(windows)]
 #[derive(Clone)]
 pub(crate) struct PlatformSpecificWebViewAttributes {
+  creation_error_handler: Option<CreationErrorHandler>,
   additional_browser_args: Option<String>,
   browser_accelerator_keys: bool,
   theme: Option<Theme>,
@@ -1679,6 +1685,7 @@ pub(crate) struct PlatformSpecificWebViewAttributes {
 impl Default for PlatformSpecificWebViewAttributes {
   fn default() -> Self {
     Self {
+      creation_error_handler: None,
       additional_browser_args: None,
       browser_accelerator_keys: true, // This is WebView2's default behavior
       default_context_menus: true,    // This is WebView2's default behavior
@@ -1694,6 +1701,14 @@ impl Default for PlatformSpecificWebViewAttributes {
 
 #[cfg(windows)]
 pub trait WebViewBuilderExtWindows {
+  /// Reports the first asynchronous failure at any [WebView2CreationStage].
+  /// The handler runs at most once per WebView, on the owning thread, with the
+  /// HRESULT when available. Failures after the WebView is dropped are ignored.
+  fn with_creation_error_handler(
+    self,
+    handler: impl Fn(WebView2CreationStage, Option<i32>) + 'static,
+  ) -> Self;
+
   /// Pass additional args to WebView2 upon creating the webview.
   ///
   /// ## Warning
@@ -1776,6 +1791,14 @@ pub trait WebViewBuilderExtWindows {
 
 #[cfg(windows)]
 impl WebViewBuilderExtWindows for WebViewBuilder<'_> {
+  fn with_creation_error_handler(
+    mut self,
+    handler: impl Fn(WebView2CreationStage, Option<i32>) + 'static,
+  ) -> Self {
+    self.platform_specific.creation_error_handler = Some(std::rc::Rc::new(handler));
+    self
+  }
+
   fn with_additional_browser_args<S: Into<String>>(mut self, additional_args: S) -> Self {
     self.platform_specific.additional_browser_args = Some(additional_args.into());
     self

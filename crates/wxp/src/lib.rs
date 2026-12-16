@@ -36,7 +36,7 @@ pub use wxp_webview::error::{Error, Result};
 // Re-export types from wry
 // --------------------------------------------------
 
-pub use wry::Rect;
+pub use wry::{Rect, WebView2CreationStage};
 pub mod dpi {
     pub use wry::dpi::{LogicalPosition, LogicalSize, Position, Size};
 }

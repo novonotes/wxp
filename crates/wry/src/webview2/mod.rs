@@ -36,6 +36,7 @@ use windows::{
 
 use self::drag_drop::DragDropController;
 use super::Theme;
+use crate::WebView2CreationStage;
 use crate::{
   custom_protocol_workaround, proxy::ProxyConfig, Error, MemoryUsageLevel, NewWindowFeatures,
   NewWindowOpener, NewWindowResponse, PageLoadEvent, Rect, RequestAsyncResponder, Result,
@@ -106,6 +107,7 @@ struct WebViewState {
   // controller that finishes *after* the owner is gone is closed instead of
   // wired up (the owner can be dropped mid-creation in a plug-in host).
   alive: bool,
+  creation_error_handler: Option<crate::CreationErrorHandler>,
   // Desired visibility, remembered so a `set_visible` issued before the
   // controller exists is applied once it does.
   visible: bool,
@@ -233,6 +235,7 @@ impl InnerWebView {
     let visible = attributes.visible;
     let state = Rc::new(RefCell::new(WebViewState {
       alive: true,
+      creation_error_handler: pl_attrs.creation_error_handler.clone(),
       visible,
       text_scale: 1.0,
       controller: None,
@@ -474,12 +477,20 @@ impl InnerWebView {
         &CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
           move |error_code, environment| {
             if let Err(error) = error_code {
-              Self::log_async_creation_error("environment", &error);
+              Self::creation_failed(
+                &creation.state,
+                WebView2CreationStage::Environment,
+                error.into(),
+              );
               return Ok(());
             }
 
             let Some(environment) = environment else {
-              Self::log_async_creation_error("environment", &windows::core::Error::from(E_POINTER));
+              Self::creation_failed(
+                &creation.state,
+                WebView2CreationStage::Environment,
+                windows::core::Error::from(E_POINTER).into(),
+              );
               return Ok(());
             };
 
@@ -508,18 +519,27 @@ impl InnerWebView {
       let hwnd = creation.hwnd;
       let incognito = creation.attributes.incognito;
       let background_color = creation.background_color;
+      let state = creation.state.clone();
       let env_for_callback = env.clone();
       let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
         move |error_code, controller| {
           Self::complete_controller_creation();
 
           if let Err(error) = error_code {
-            Self::log_async_creation_error("controller", &error);
+            Self::creation_failed(
+              &creation.state,
+              WebView2CreationStage::Controller,
+              error.into(),
+            );
             return Ok(());
           }
 
           let Some(controller) = controller else {
-            Self::log_async_creation_error("controller", &windows::core::Error::from(E_POINTER));
+            Self::creation_failed(
+              &creation.state,
+              WebView2CreationStage::Controller,
+              windows::core::Error::from(E_POINTER).into(),
+            );
             return Ok(());
           };
 
@@ -545,19 +565,34 @@ impl InnerWebView {
                     A: a,
                   }) {
                     Self::complete_controller_creation();
-                    return Self::log_async_creation_error("controller options", &error);
+                    return Self::creation_failed(
+                      &state,
+                      WebView2CreationStage::ControllerOptions,
+                      error.into(),
+                    );
                   }
                 }
               }
 
               if let Err(error) = controller_opts.SetIsInPrivateModeEnabled(incognito) {
                 Self::complete_controller_creation();
-                return Self::log_async_creation_error("controller options", &error);
+                return Self::creation_failed(
+                  &state,
+                  WebView2CreationStage::ControllerOptions,
+                  error.into(),
+                );
               }
 
               env10.CreateCoreWebView2ControllerWithOptions(hwnd, &controller_opts, &handler)
             }
-            Err(error) => Err(error),
+            Err(error) => {
+              Self::complete_controller_creation();
+              return Self::creation_failed(
+                &state,
+                WebView2CreationStage::ControllerOptions,
+                error.into(),
+              );
+            }
           }
         } else {
           env.CreateCoreWebView2Controller(hwnd, &handler)
@@ -566,7 +601,7 @@ impl InnerWebView {
 
       if let Err(error) = result {
         Self::complete_controller_creation();
-        Self::log_async_creation_error("controller", &error);
+        Self::creation_failed(&state, WebView2CreationStage::Controller, error.into());
       }
     }));
   }
@@ -606,8 +641,24 @@ impl InnerWebView {
 
   // Uses `log` unconditionally: these failures happen in callbacks with no caller to return an
   // error to, so they must stay visible in release builds.
-  fn log_async_creation_error(context: &str, error: &windows::core::Error) {
-    log::error!("WebView2 async {context} creation failed: {error:?}");
+  fn creation_failed(state: &RefCell<WebViewState>, stage: WebView2CreationStage, error: Error) {
+    log::error!("WebView2 async {} failed: {error:?}", stage.as_str());
+    // A completion can arrive after the owner has gone. Release the borrow before
+    // calling user code, which may itself close the WebView.
+    let handler = {
+      let mut state = state.borrow_mut();
+      if !state.alive {
+        return;
+      }
+      state.creation_error_handler.take()
+    };
+    if let Some(handler) = handler {
+      let hresult = match error {
+        Error::WebView2Error(webview2_com::Error::WindowsError(err)) => Some(err.code().0),
+        _ => None,
+      };
+      handler(stage, hresult);
+    }
   }
 
   fn finish_create_controller(
@@ -650,7 +701,11 @@ impl InnerWebView {
     ) {
       Ok(initialized) => initialized,
       Err(error) => {
-        log::error!("WebView2 initialization failed after controller creation: {error:?}");
+        Self::creation_failed(
+          &creation.state,
+          WebView2CreationStage::Initialization,
+          error,
+        );
         let _ = unsafe { controller.Close() };
         return;
       }
@@ -660,6 +715,7 @@ impl InnerWebView {
     // meantime is buffered in `pending_navigation` like any other pre-creation request.
     let script_webview = webview.clone();
     let failure_controller = controller.clone();
+    let state = creation.state.clone();
     let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
       move |error_code, _| {
         // Registration leaves a window in which the owner can be dropped and `hwnd` destroyed.
@@ -670,7 +726,11 @@ impl InnerWebView {
 
         if let Err(error) = error_code {
           // A page without the IPC bridge cannot talk to the host.
-          log::error!("WebView2 initialization script registration failed: {error:?}");
+          Self::creation_failed(
+            &creation.state,
+            WebView2CreationStage::InitializationScript,
+            error.into(),
+          );
           let _ = unsafe { controller.Close() };
           return Ok(());
         }
@@ -717,7 +777,15 @@ impl InnerWebView {
         // A request made while creation was in flight is newer than the URL given at construction.
         if let Some(navigation) = pending_navigation.or(initial_navigation) {
           if let Err(error) = Self::apply_navigation(&env, &webview, navigation) {
-            log::error!("WebView2 navigation failed: {error:?}");
+            Self::creation_failed(
+              &creation.state,
+              WebView2CreationStage::InitialNavigation,
+              error,
+            );
+            // The failure callback may have closed the window before keyboard routing is installed.
+            if !creation.state.borrow().alive {
+              return Ok(());
+            }
           }
         }
 
@@ -734,7 +802,11 @@ impl InnerWebView {
       script_webview.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(init_script), &handler)
     };
     if let Err(error) = result {
-      log::error!("WebView2 initialization script registration failed: {error:?}");
+      Self::creation_failed(
+        &state,
+        WebView2CreationStage::InitializationScript,
+        error.into(),
+      );
       let _ = unsafe { failure_controller.Close() };
     }
   }

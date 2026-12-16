@@ -3,13 +3,16 @@
 //! content without moving focus or intercepting the host's other windows.
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::UI::HiDpi::{
+    LogicalToPhysicalPointForPerMonitorDPI, PhysicalToLogicalPointForPerMonitorDPI,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows_sys::Win32::UI::Input::{
     GetCurrentInputMessageSource, IMDT_UNAVAILABLE, INPUT_MESSAGE_SOURCE,
 };
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetParent, IsChild, PostMessageW, WM_MOUSEWHEEL, WindowFromPoint,
+    GetParent, IsChild, PostMessageW, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WindowFromPoint,
 };
 
 pub(super) struct ParentWheel {
@@ -18,19 +21,17 @@ pub(super) struct ParentWheel {
 }
 
 impl ParentWheel {
-    pub(super) fn install(container: HWND) -> Option<Self> {
+    pub(super) fn install(container: HWND) -> Result<Self, &'static str> {
         // The wry container exists before WebView2 finishes initializing. Its
         // HWND distinguishes views sharing a parent without storing a Rust pointer.
         let parent = unsafe { GetParent(container) };
-        if parent.is_null()
-            || unsafe { SetWindowSubclass(parent, Some(parent_proc), container as usize, 0) } == 0
-        {
-            // A host on another UI thread cannot be subclassed. Keyboard focus
-            // must still be returned even if wheel forwarding is unavailable.
-            log::warn!("Could not install parent wheel forwarding for WebView");
-            return None;
+        if parent.is_null() {
+            return Err("WebView container has no parent");
         }
-        Some(Self { parent, container })
+        if unsafe { SetWindowSubclass(parent, Some(parent_proc), container as usize, 0) } == 0 {
+            return Err("SetWindowSubclass failed");
+        }
+        Ok(Self { parent, container })
     }
 }
 
@@ -49,27 +50,46 @@ unsafe extern "system" fn parent_proc(
     id: usize,
     _data: usize,
 ) -> LRESULT {
-    if msg == WM_MOUSEWHEEL && unsafe { GetFocus() } == parent && is_device_input() {
+    if matches!(msg, WM_MOUSEWHEEL | WM_MOUSEHWHEEL)
+        && unsafe { GetFocus() } == parent
+        && is_device_input()
+    {
         // Both screen coordinates are signed, including on secondary monitors.
         let point = POINT {
             x: i32::from(lparam as i16),
             y: i32::from((lparam >> 16) as i16),
         };
         let target = unsafe { WindowFromPoint(point) };
-        if post_to_content(id as HWND, target, wparam, lparam) {
+        if post_to_content(parent, id as HWND, target, msg, wparam, point) {
             return 0;
         }
     }
     unsafe { DefSubclassProc(parent, msg, wparam, lparam) }
 }
 
-fn post_to_content(container: HWND, target: HWND, wparam: WPARAM, lparam: LPARAM) -> bool {
+fn post_to_content(
+    parent: HWND,
+    container: HWND,
+    target: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    mut point: POINT,
+) -> bool {
     // A host may have several views and native controls under the same parent.
-    // Post only to this view's content, preserving the delta and modifiers
-    // without synchronously re-entering the renderer on the host stack.
-    unsafe {
-        IsChild(container, target) != 0 && PostMessageW(target, WM_MOUSEWHEEL, wparam, lparam) != 0
+    if unsafe { IsChild(container, target) } == 0 {
+        return false;
     }
+
+    // PostMessage passes the packed screen coordinates verbatim. Convert via
+    // physical pixels because either window can be DPI-virtualized.
+    if unsafe { LogicalToPhysicalPointForPerMonitorDPI(parent, &mut point) } == 0
+        || unsafe { PhysicalToLogicalPointForPerMonitorDPI(target, &mut point) } == 0
+    {
+        return false;
+    }
+    let lparam = (point.x as u16 as LPARAM) | ((point.y as u16 as LPARAM) << 16);
+    // Avoid synchronously re-entering the renderer on the host stack.
+    unsafe { PostMessageW(target, msg, wparam, lparam) != 0 }
 }
 
 fn is_device_input() -> bool {
@@ -100,10 +120,10 @@ mod tests {
                 w!("STATIC"),
                 null(),
                 if parent.is_null() { WS_POPUP } else { WS_CHILD },
+                if parent.is_null() { -30 } else { 0 },
                 0,
-                0,
-                1,
-                1,
+                64,
+                64,
                 parent,
                 null_mut(),
                 null_mut(),
@@ -148,21 +168,29 @@ mod tests {
         let content = window(window(container));
         let sibling = window(parent);
         let wparam = (120 << 16) | 0x0004; // One notch with Shift held.
-        let lparam = (30 << 16) | 0xffec; // Screen position (-20, 30).
+        let point = POINT { x: -20, y: 30 };
+        let lparam = (30 << 16) | 0xffec;
 
-        assert!(!post_to_content(container, sibling, wparam, lparam));
-        assert!(!post_to_content(container, parent, wparam, lparam));
-        assert!(post_to_content(container, content, wparam, lparam));
-        let mut msg: MSG = unsafe { std::mem::zeroed() };
-        let next_wheel = |msg: &mut MSG| unsafe {
-            PeekMessageW(msg, parent, WM_MOUSEWHEEL, WM_MOUSEWHEEL, PM_REMOVE) != 0
-        };
-        assert!(next_wheel(&mut msg));
-        assert_eq!(
-            (msg.hwnd, msg.wParam, msg.lParam),
-            (content, wparam, lparam)
-        );
-        assert!(!next_wheel(&mut msg));
+        for wheel in [WM_MOUSEWHEEL, WM_MOUSEHWHEEL] {
+            assert!(!post_to_content(
+                parent, container, sibling, wheel, wparam, point
+            ));
+            assert!(!post_to_content(
+                parent, container, parent, wheel, wparam, point
+            ));
+            assert!(post_to_content(
+                parent, container, content, wheel, wparam, point
+            ));
+            let mut msg: MSG = unsafe { std::mem::zeroed() };
+            let next_wheel =
+                |msg: &mut MSG| unsafe { PeekMessageW(msg, parent, wheel, wheel, PM_REMOVE) != 0 };
+            assert!(next_wheel(&mut msg));
+            assert_eq!(
+                (msg.hwnd, msg.message, msg.wParam, msg.lParam),
+                (content, wheel, wparam, lparam)
+            );
+            assert!(!next_wheel(&mut msg));
+        }
         unsafe { DestroyWindow(parent) };
     }
 }

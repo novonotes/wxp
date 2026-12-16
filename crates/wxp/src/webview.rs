@@ -197,15 +197,21 @@ impl WebViewDispatch {
 
     /// Posts a request to move focus back to the parent window.
     ///
-    /// On Windows this also lets the WebView receive vertical wheel input over
-    /// its content while the parent has keyboard focus, even when scrolling
-    /// inactive windows is disabled.
+    /// On Windows this also lets the WebView receive vertical and horizontal
+    /// wheel input over its content while the parent has keyboard focus, even
+    /// when scrolling inactive windows is disabled.
     pub fn post_focus_parent(&self) -> Result<()> {
         self.post_webview_op("focus_parent", |native| {
             #[cfg(windows)]
             native.parent_wheel.get_or_init(|| {
                 use wry::WebViewExtWindows;
+                // Cache failure too. A parent on another UI thread cannot be
+                // subclassed, and retrying on every focus return won't fix it.
                 parent_wheel::ParentWheel::install(native.view.hwnd().0)
+                    .inspect_err(|reason| {
+                        log::warn!("Could not forward parent wheel input: {reason}")
+                    })
+                    .ok()
             });
             native.view.focus_parent()
         })

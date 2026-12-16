@@ -1662,8 +1662,12 @@ impl WebViewBuilderExtIos for WebViewBuilder<'_> {
 }
 
 #[cfg(windows)]
+type CreationErrorHandler = std::rc::Rc<dyn Fn(&'static str, Option<i32>)>;
+
+#[cfg(windows)]
 #[derive(Clone)]
 pub(crate) struct PlatformSpecificWebViewAttributes {
+  creation_error_handler: Option<CreationErrorHandler>,
   additional_browser_args: Option<String>,
   browser_accelerator_keys: bool,
   theme: Option<Theme>,
@@ -1679,6 +1683,7 @@ pub(crate) struct PlatformSpecificWebViewAttributes {
 impl Default for PlatformSpecificWebViewAttributes {
   fn default() -> Self {
     Self {
+      creation_error_handler: None,
       additional_browser_args: None,
       browser_accelerator_keys: true, // This is WebView2's default behavior
       default_context_menus: true,    // This is WebView2's default behavior
@@ -1694,6 +1699,13 @@ impl Default for PlatformSpecificWebViewAttributes {
 
 #[cfg(windows)]
 pub trait WebViewBuilderExtWindows {
+  /// Reports failures after construction returns, including the initial navigation request.
+  /// The callback runs on the owning thread with a static stage and the HRESULT, if available.
+  fn with_creation_error_handler(
+    self,
+    handler: impl Fn(&'static str, Option<i32>) + 'static,
+  ) -> Self;
+
   /// Pass additional args to WebView2 upon creating the webview.
   ///
   /// ## Warning
@@ -1776,6 +1788,14 @@ pub trait WebViewBuilderExtWindows {
 
 #[cfg(windows)]
 impl WebViewBuilderExtWindows for WebViewBuilder<'_> {
+  fn with_creation_error_handler(
+    mut self,
+    handler: impl Fn(&'static str, Option<i32>) + 'static,
+  ) -> Self {
+    self.platform_specific.creation_error_handler = Some(std::rc::Rc::new(handler));
+    self
+  }
+
   fn with_additional_browser_args<S: Into<String>>(mut self, additional_args: S) -> Self {
     self.platform_specific.additional_browser_args = Some(additional_args.into());
     self

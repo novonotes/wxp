@@ -15,17 +15,33 @@ pub enum PageLoadState {
     Finished,
 }
 
+#[cfg(any(windows, test))]
+type FailureHandler = Box<dyn FnOnce(&'static str, Option<i32>)>;
+
+// A controller request can fail before the caller receives the monitor.
+// Keep the first failure so registration order cannot hide it.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct Creation {
+    failure: Cell<Option<(&'static str, Option<i32>)>>,
+    handler: Cell<Option<FailureHandler>>,
+}
+
 /// Handle for reading [`PageLoadState`] on the thread that owns the WebView.
 ///
 /// It can outlive the WebView, so a watchdog can hold it without extending the WebView's lifetime.
 #[derive(Clone)]
 pub struct PageLoadMonitor {
     state: Rc<Cell<PageLoadState>>,
+    #[cfg(any(windows, test))]
+    creation: Rc<Creation>,
 }
 
 impl PageLoadMonitor {
     pub(crate) fn new() -> Self {
         Self {
+            #[cfg(any(windows, test))]
+            creation: Rc::default(),
             state: Rc::new(Cell::new(PageLoadState::NotStarted)),
         }
     }
@@ -35,6 +51,26 @@ impl PageLoadMonitor {
         self.state.get()
     }
 
+    /// Registers one observer on the owning thread, replacing any pending observer.
+    /// An earlier WebView2 failure is delivered immediately. The stage is a static
+    /// backend label and only native errors carry an HRESULT.
+    #[cfg(any(windows, test))]
+    pub fn on_creation_error(&self, handler: impl FnOnce(&'static str, Option<i32>) + 'static) {
+        if let Some((stage, hresult)) = self.creation.failure.get() {
+            handler(stage, hresult);
+        } else {
+            self.creation.handler.set(Some(Box::new(handler)));
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn creation_failed(&self, stage: &'static str, hresult: Option<i32>) {
+        self.creation.failure.set(Some((stage, hresult)));
+        if let Some(handler) = self.creation.handler.take() {
+            handler(stage, hresult);
+        }
+    }
+
     pub(crate) fn record(&self, event: PageLoadEvent) {
         let state = match event {
             PageLoadEvent::Started => PageLoadState::Started,
@@ -42,5 +78,25 @@ impl PageLoadMonitor {
         };
         log::info!("WebView page load state: {state:?}");
         self.state.set(state);
+    }
+}
+
+#[test]
+fn creation_failure_reaches_the_observer_in_either_order() {
+    for early in [true, false] {
+        let monitor = PageLoadMonitor::new();
+        let observed = Rc::new(Cell::new(None));
+        let fail = || monitor.creation_failed("controller", Some(-2147024891));
+        if early {
+            fail();
+        }
+        let result = observed.clone();
+        monitor
+            .clone()
+            .on_creation_error(move |stage, hr| result.set(Some((stage, hr))));
+        if !early {
+            fail();
+        }
+        assert_eq!(observed.get(), Some(("controller", Some(-2147024891))));
     }
 }
